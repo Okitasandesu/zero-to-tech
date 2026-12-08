@@ -1,8 +1,13 @@
-# Nginx 部署一个静态主页：从步骤到原理
+# Nginx 部署一个前端站点：从步骤到原理
 
-> 目标：把 `/home/wyx/zero-to-tech/index.html` 变成 `http://localhost/` 的主页面。
+> 目标：把 `/home/wyx/zero-to-tech` 发布到 `http://localhost/`。
 > 方式：方案 B —— 新建独立站点配置，而不是改写 nginx 自带的 default 站点。
-> 记录时间：2026-12-06 ｜ 环境：Ubuntu + nginx 1.18.0 (systemd 管理)
+> 环境：Ubuntu + nginx 1.18.0 (systemd 管理)，Node 22 / Vite 8
+>
+> **文档分两个阶段：**
+> - **第 1 阶段**（第 1~7 节，2026-12-06）：纯静态 HTML，`root` 指向项目目录。
+> - **第 2 阶段**（第 9 节，2026-12-08）：项目升级为 **React + Vite**，`root` 指向 `dist/`，引入 hash 缓存策略。
+> 两阶段的 `location` 匹配规则、`-t`/`reload` 机制、权限原理完全通用。
 
 ---
 
@@ -209,7 +214,11 @@ nginx: [emerg] a duplicate default server for 0.0.0.0:80
 
 ---
 
-## 3. 逐行读懂站点配置
+## 3. 逐行读懂站点配置（第 1 阶段：纯静态版）
+
+> ⏭️ **本文档分两个阶段。** 第 3~7 节是「纯静态 HTML」阶段的成果（`root` 指向项目目录、`try_files =404`）。
+> 项目改用 React + Vite 之后，配置发生了几处关键变化，见 **第 9 节**。
+> 两版的 `location` 匹配规则、"`expires` 与 `add_header Cache-Control` 二选一"的结论仍然通用。
 
 `/etc/nginx/sites-available/zero-to-tech`：
 
@@ -361,6 +370,10 @@ worker 以 `www-data` 身份运行，所以要按这个身份去审一遍**路�
 | 中文乱码 | 缺 `charset utf-8;` 且页面没 meta charset | `curl -I` 看有无 `charset` |
 | 改了配置没变化 | 只改了 `sites-available` 没 reload；或浏览器缓存 | `sudo nginx -t && sudo systemctl reload nginx`；Ctrl+Shift+R |
 | `403` 但 error.log 干净 | 请求没到 nginx（端口/防火墙/别的服务占着 80） | `ss -ltnp \| grep :80` |
+| **白屏，控制台报 MIME / 语法错** | `root` 指着源码目录，发出了 `.jsx` | `curl -I /src/main.jsx`，若是 200 就是这种情况 |
+| **刷新子路径 404，但点导航正常** | history 路由 + 无 SPA 回退（本项目有意如此） | `curl -o /dev/null -w '%{http_code}' /text-lab` |
+| **发了新版，部分用户还是旧的** | `index.html` 被缓存了 | `curl -I /` 看 `Cache-Control` 是否 `no-cache` |
+| **改了代码但线上没变** | 忘了 `npm run build`（`dist/` 不入库） | `ls -l dist/assets/` 看 hash 是否变了 |
 
 ---
 
@@ -387,18 +400,268 @@ worker 以 `www-data` 身份运行，所以要按这个身份去审一遍**路�
 
 ---
 
+## 9. 第 2 阶段：项目升级为 React + Vite 之后
+
+第 3~7 节的配置有一个隐含前提：**磁盘上的文件就是网站**。
+引入 Vite 之后这个前提不成立了，旧配置会直接白屏。这一节记录变化的全过程。
+
+### 9.1 症状：白屏 + 刷新 404
+
+换框架后什么都没改，线上却是白底一片。三个实测证据：
+
+| 请求 | 期望 | 实际 |
+|---|---|---|
+| `GET /` | 渲染页面 | 200，但返回的是**项目根**的 `index.html`（里面写 `<script src="/src/main.jsx">`）|
+| `GET /src/main.jsx` | — | 200 `application/octet-stream` |
+| `GET /text-lab` | 200 | **404** |
+
+两个独立的错因，必须分开看：
+
+1. **白屏** = 服务端把 **JSX 源文件**当静态文件发出去了。浏览器拿到 `type=module` 的 `.jsx`，既不认识 JSX 语法，Content-Type 也不对，所以不执行。**Vite 项目必须发构建产物，不能发源码。**
+2. **404** = 前端路由是「假路径」。`useRoute` 用 `history.pushState` 把 `/text-lab` 写进地址栏，但磁盘上从没有这个文件。**刷新 = 浏览器真的向服务器请求 `/text-lab`**，服务器找不到 → 404。
+
+### 9.2 心智模型：URL 不再对应源码
+
+```
+静态阶段：   磁盘文件 = URL
+            /style.css  →  zero-to-tech/style.css
+
+Vite 阶段：  构建产物 = 站点
+            URL  →  dist/ 里的文件
+```
+
+源码里 `index.html` 只是一张**入口模板**，它的 `<script src="/src/main.jsx">` 是给 Vite 看的，不是给浏览器看的。构建时 Vite 会沿这条链把整棵模块图打包，生成一份浏览器能直接跑的东西：
+
+```
+项目根/index.html          (源码，含 /src/main.jsx)
+      │  npm run build
+      ▼
+dist/index.html            (产物：含 /assets/index-DIBa75ql.js)
+dist/assets/index-DIBa75ql.js
+dist/assets/index-CoFKMB_z.css
+```
+
+所以第 2 阶段唯一的根本改动是：**`root` 指向 `dist/`，而不是项目根。**
+
+### 9.3 构建产物里的 hash 文件名是什么意思
+
+规则就写在 Vite 源码里（`node_modules/vite/dist/node/chunks/node.js`）：
+
+```js
+assetFileNames: "[name]-[hash].[ext]"      // → index-DIBa75ql.js
+```
+
+**hash 是内容指纹**，内容不同则名字必不同。实测（往产物末尾加一行注释）：
+
+| 文件 | sha256 前 16 位 |
+|---|---|
+| `index-DIBa75ql.js` 原样 | `604896e67376108f` |
+| 同一文件加一行注释 | `45abacd066510d2d` |
+
+得到一条可依赖的不变式：
+
+> **同名文件的内容永远不变；内容一变，URL 必变。**
+
+这就是「长缓存」的根基。
+
+### 9.4 为什么 `assets/` 能缓存一年，`index.html` 必须不缓存
+
+`index.html` 是唯一的**没 hash 的文件**，它是「入口清单」：
+
+```html
+<script src="/assets/index-DIBa75ql.js"></script>
+<link rel="stylesheet" href="/assets/index-CoFKMB_z.css">
+```
+
+两种文件的性质完全相反：
+
+| | 文件名 | 内容 | 缓存策略 | 理由 |
+|---|---|---|---|---|
+| `assets/index-<hash>.*` | 随内容变 | 永不变 | `max-age=31536000, immutable` | 名字唯一，不会拿到旧内容 |
+| `index.html` | **固定** | 每次都变 | `no-cache` | 名字固定，缓存了就拿不到新清单 |
+
+**先推演 `index.html` 被缓存一年会发生什么**：
+
+```
+用户本地缓存着 12-06 的 index.html，里面写 index-DIBa75ql.js
+12-08 你发布新版 → dist 里只剩 index-A9f2Kv3p.js
+用户打开网站 → 读缓存里的旧 index.html → 请求 index-DIBa75ql.js
+     → 服务器上已删 → 404 → 白屏
+```
+
+这是最典型的线上事故：代码没问题、部署也没问题，用户就是白屏；强刷能好、第二天又坏。所以策略必须反向：
+
+```
+index.html   →  no-cache           每次向服务器验证，拿到最新清单
+assets/*     →  1 年 immutable     名字唯一，随便存
+```
+
+两个概念澄清：
+
+- **`no-cache` 不是「不缓存」**，而是「可以存，但每次使用前必须向服务器验证」。配合 ETag，没变就 304，省流量。真正完全不存是 `no-store`。
+- **`immutable`** 更进一步：连条件请求都省了，浏览器直接读本地，零往返。前提是文件名真的随内容变（hash 保证了这点）。
+
+实测响应头：
+
+```
+GET /              → Cache-Control: no-cache
+GET /assets/x.js   → Cache-Control: public, max-age=31536000, immutable
+```
+
+### 9.5 关掉 SPA 回退：主动选择 404
+
+常见做法是加一行 `try_files $uri $uri/ /index.html;`，让所有找不到的路径都回退到首页，由前端 JS 决定显示哪一页。
+**本项目刻意不这么做**，`location /` 保持 `=404`。
+
+实测行为（沙箱 8099 端口 + 真实 `dist/`）：
+
+| 请求 | 状态 | 说明 |
+|---|---|---|
+| `/` | 200 | 命中目录 → `index.html` |
+| `/index.html` | 200 | 直接命中 |
+| `/text-lab` | **404** | 磁盘无此文件，不回退 |
+| `/text-lab/abc/def` | **404** | 同上 |
+| `/src/main.jsx` | **404** | 源码不在 `dist/` 里，天然不可访问 |
+| `/assets/index-*.js` | 200 `immutable` | 静态资源正常 |
+| `/.git/config` | 403 | `deny all` 兜底 |
+
+**这个选择的教学价值正好在于「能看见问题」**：
+
+- 点导航进 `/text-lab` → 正常显示，因为**没有发请求**，是 JS 换的页面；
+- 在 `/text-lab` 按 F5 → **404**。
+
+这一对比把 history 路由的本质代价暴露出来：**服务端不知道 `/text-lab` 这个 URL 该返回什么**。真实项目为了修它才加 SPA 回退，或者用 SSG / Next.js 做预渲染。先看着 404，比一上来就抄回退配置更能理解它为什么存在。
+
+> 副作用要顺带知道：没有回退，`/src/main.jsx` 这类源码路径也返回 404 而不是内容泄露，反而更安全。
+
+### 9.6 第 2 阶段的完整配置
+
+`deploy/zero-to-tech.conf`（权威版本在仓库里，这里只讲解）：
+
+```nginx
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+
+    root /home/wyx/zero-to-tech/dist;   # ① 指向构建产物
+    index index.html;
+    charset utf-8;
+
+    gzip on;                             # ② 压缩：JS 229KB → 75KB
+    gzip_types text/css application/javascript application/json image/svg+xml;
+    gzip_min_length 1024;
+
+    location / { try_files $uri $uri/ =404; }        # ③ 不回退
+
+    location = /index.html {                          # ④ 清单不缓存
+        add_header Cache-Control "no-cache";
+    }
+
+    location /assets/ {                               # ⑤ hash 资源长缓存
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        access_log off;
+    }
+
+    location ~ /\. { deny all; }
+}
+```
+
+与第 1 阶段（第 3 节）相比，只有四处变化：
+
+| # | 变化 | 原因 |
+|---|---|---|
+| ① | `root` 项目根 → `dist/` | 只能发构建产物 |
+| ② | 新增 `gzip_types` | 全局 `gzip on` 默认只压 html |
+| ③ | `try_files` 保持 `=404` | 有意关闭回退 |
+| ④⑤ | 删除旧的 `\.(css\|js\|...)$` 正则缓存块，改 `location /assets/` | 产物只有 `/assets/` 下带 hash 的文件，正则块已无用 |
+
+**gzip 实测收益**（本地真实产物）：
+
+| 文件 | 原始 | gzip 后 | 压缩率 |
+|---|---|---|---|
+| `index-DIBa75ql.js` | 229,893 B | 74,688 B | 67% |
+| `index-CoFKMB_z.css` | 5,518 B | 1,808 B | 67% |
+
+curl 验证：`curl -H 'Accept-Encoding: gzip' -D- -o /dev/null http://127.0.0.1/assets/index-DIBa75ql.js | grep content-encoding`
+
+### 9.7 发布流程
+
+```bash
+npm run build                 # 生成 dist/，资源文件名带新 hash
+sudo bash deploy/apply.sh     # 装配置 + nginx -t + reload + 自检（幂等）
+```
+
+要点：
+
+- `.gitignore` 已忽略 `dist/`，**产物不入库**。所以每次发布都得先构建；服务器上没有 Node 时，改成本地构建后同步产物（`rsync -a --delete dist/ user@host:/var/www/zero-to-tech/`），nginx 的 `root` 指向那个目录。
+- 因为 `index.html` 是 `no-cache`、资源是 hash 名，**发布后用户不需要强刷**：新清单带来新资源地址。这正是 hash 设计要解决的问题。
+- `dist/` 位于 `/home/wyx/` 下，权限要求与第 5 节完全相同（各级目录需要 `x`，文件需要 `r`）。
+
+### 9.8 踩坑复现：`expires` + `add_header Cache-Control` 重复
+
+同一个坑踩了两次。第 2 阶段最初写的是：
+
+```nginx
+location /assets/ {
+    expires 1y;
+    add_header Cache-Control "public, immutable";   # ← 多余
+}
+```
+
+实测发出**两个** `Cache-Control`：
+
+```
+Cache-Control: max-age=31536000        ← expires 加的
+Cache-Control: public, immutable       ← add_header 加的
+```
+
+浏览器会把两个头合并，结果能用，但语义重复。**结论（两次踩坑后定死）**：`expires` 与 `add_header Cache-Control` 二选一；需要组合值时只用一个 `add_header` 写完整。
+
+### 9.9 自检脚本怎么保证「真生效」
+
+`deploy/apply.sh` 第 7 步不只看状态码 200，而是逐项断言：
+
+```
+/                            -> 200  ✅ 入口
+/text-lab                    -> 404  ✅ 前端路由无回退（设计如此）
+/src/main.jsx                -> 404  ✅ 源码不应可访问
+首页含 #root 挂载点           ✅
+index.html 引用的每个资源      -> 200  ✅（自动解析 hash 文件名，不写死）
+Cache-Control: /             -> no-cache                         ✅
+Cache-Control: assets        -> public, max-age=31536000, immutable ✅
+```
+
+两个设计点：
+
+1. **不写死 `index-DIBa75ql.js`**，而是从 `dist/index.html` 里正则提取 `"/assets/..."` 再逐个断言。这样每次发版 hash 变了脚本不用改。
+2. **断言失败必须能失败**。我做过反向测试：把 `=404` 故意改成 `/index.html`（开了回退），自检立刻红：
+
+   ```
+   /text-lab      -> 200  ❌ 期望 404  前端路由无回退，应为 404（设计如此）
+   /src/main.jsx  -> 200  ❌ 期望 404
+   自检失败 ❌ 退出码=1
+   ```
+
+   一个永远绿的检查等于没有检查。
+
+**过程中修掉的一个真 bug**：`assert()` 最初把响应体都写到同一个临时文件，导致后面检查首页内容时读到的是上一个请求的 body，误报「首页内容异常」。正确做法是每次用独立临时文件，或在做覆盖性请求前先取好需要检查的响应体。
+
+---
+
 ## 附录 A：仓库里的 `deploy/` 目录
 
 配置和脚本已随代码一起入库，**权威版本以文件为准**（本文档只讲解思路，避免两处内容漂移）：
 
 ```
 deploy/
-├── zero-to-tech.conf   # 站点配置模板（就是第 3 节那份，端口 80 + default_server）
-├── apply.sh            # 部署：装配置 → 停 default → 启用 → nginx -t → reload → 自检
+├── zero-to-tech.conf   # 站点配置模板（第 9 节那版：root 指向 dist/、关闭回退、hash 缓存）
+├── apply.sh            # 部署：检查 dist → 装配置 → 停 default → 启用 → nginx -t → reload → 断言自检
 └── rollback.sh         # 回滚：删本站软链 → 恢复 default → reload
 ```
 
 ```bash
+npm run build                  # 先构建产物（dist/ 不入库）
 sudo bash deploy/apply.sh      # 部署
 sudo bash deploy/rollback.sh   # 回滚
 ```
@@ -442,4 +705,10 @@ sudo nginx -t && sudo systemctl reload nginx        # 校验 + 平滑加载
 
 # 验
 curl -I http://127.0.0.1/
+
+# Vite 项目发布（第 9 节）
+npm run build && sudo bash deploy/apply.sh
+curl -sS -D- -o /dev/null http://127.0.0.1/assets/index-*.js | grep -i cache-control   # 应用 immutable
+curl -sS -D- -o /dev/null http://127.0.0.1/ | grep -i cache-control                     # 应为 no-cache
+curl -o /dev/null -w '%{http_code}\n' http://127.0.0.1/text-lab                        # 404（无回退）
 ```
