@@ -2,12 +2,13 @@
 
 > 目标：把 `/home/wyx/zero-to-tech` 发布到 `http://localhost/`。
 > 方式：方案 B —— 新建独立站点配置，而不是改写 nginx 自带的 default 站点。
-> 环境：Ubuntu + nginx 1.18.0 (systemd 管理)，Node 22 / Vite 8
+> 环境：Ubuntu + nginx 1.18.0 (systemd 管理)，Node 22；Vite 8 → Next.js 16
 >
-> **文档分两个阶段：**
+> **文档分三个阶段：**
 > - **第 1 阶段**（第 1~7 节，2026-12-06）：纯静态 HTML，`root` 指向项目目录。
 > - **第 2 阶段**（第 9 节，2026-12-08）：项目升级为 **React + Vite**，`root` 指向 `dist/`，引入 hash 缓存策略。
-> 两阶段的 `location` 匹配规则、`-t`/`reload` 机制、权限原理完全通用。
+> - **第 3 阶段**（第 10 节，2026-12-08）：项目升级为 **Next.js 16**。当前采用**静态导出**（`out/`），同时完整记录了 **Node 生产服务 + nginx 反向代理** 的做法作为备选。
+> 各阶段的 `location` 匹配规则、`-t`/`reload` 机制、权限原理、缓存原理完全通用。
 
 ---
 
@@ -649,20 +650,332 @@ Cache-Control: assets        -> public, max-age=31536000, immutable ✅
 
 ---
 
+## 10. 第 3 阶段：项目升级为 Next.js 16（静态导出 + 反向代理两套方案）
+
+Next.js 与 Vite 的根本区别：**Vite 只产出文件，Next.js 默认还包含一个服务器**。所以部署方式出现了分叉，本节两套都记录，当前采用静态导出。
+
+### 10.1 先搞清楚：Next.js 有两种部署形态
+
+打开 `node_modules/next/dist/docs/app/getting-started/deploying.md`，官方给出的选项：
+
+| 部署形态 | 需要常驻 Node 进程 | 功能支持 | 本项目状态 |
+|---|---|---|---|
+| **Node.js 服务器**（`next start`） | 是 | 全部 | 备选，见 10.7 |
+| **静态导出**（`output: 'export'`） | 否 | 受限（无服务端功能） | **当前采用** |
+
+本项目只有两个纯展示页面，没有 API 路由、Server Actions、动态路由，静态导出完全够用，而且部署方式可以延续前两个阶段的思路：**nginx 直接服务一个目录**。
+
+### 10.2 两个阶段的心智模型对比
+
+```
+Vite 阶段：    npm run build → dist/      → nginx root 指向 dist/
+Next 静态：    npm run build → out/       → nginx root 指向 out/
+Next Node：    npm run build → .next/     → next start 常驻 → nginx proxy_pass 过去
+```
+
+前两种是「nginx 读文件」，第三种是「nginx 转发请求」。这是 nginx 的两种角色：**Web 服务器** vs **反向代理**。
+
+### 10.3 静态导出怎么配
+
+`next.config.mjs`：
+
+```js
+const nextConfig = {
+  output: "export",       // 构建为纯静态文件，输出到 out/
+  trailingSlash: true,    // 见 10.5，解决 /text-lab 问题
+};
+```
+
+`npm run build` 的产物（与 Vite 的 `dist/` 对比）：
+
+```
+out/
+├── index.html                    ← /
+├── text-lab/
+│   └── index.html                ← /text-lab（trailingSlash: true 时）
+├── 404.html                      ← Next.js 自己的 404 页面
+├── text-lab.txt、__next.*.txt    ← 客户端导航用的数据（RSC payload）
+└── _next/static/chunks/*.js|css  ← 带 hash 的资源（同 Vite 的 assets/）
+```
+
+**关键差异 1：路由是真实的 HTML 文件。** Vite 版只有一张 `index.html`，`/text-lab` 靠 JS 在浏览器里切换；Next.js 则为每条路由预渲染一个 HTML。这就是「预渲染」：用户收到的首屏 HTML 已经包含完整内容。
+
+**关键差异 2：自带 404.html。** 不需要自己写 404 页面。
+
+**关键差异 3：多出 `.txt` 文件。** 这是 React Server Components 的载荷，点击 `<Link>` 时浏览器会去取它来实现客户端导航。nginx 必须能正常返回这些文件，否则点击导航会失败。
+
+### 10.4 nginx 配置
+
+```nginx
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+
+    root /home/wyx/zero-to-tech/out;       # ① 指向 out/，不是 dist/
+    index index.html;
+    charset utf-8;
+
+    gzip on;
+    gzip_types text/css application/javascript application/json image/svg+xml text/plain;
+    gzip_min_length 1024;
+
+    location / {
+        add_header Cache-Control "no-cache";
+        try_files $uri $uri/index.html $uri.html =404;    # ②
+    }
+
+    location /_next/static/ {                              # ③ hash 资源长缓存
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        access_log off;
+        try_files $uri =404;
+    }
+
+    error_page 404 /404.html;                              # ④ 用 Next.js 的 404
+    location = /404.html {
+        internal;
+        add_header Cache-Control "no-cache";
+    }
+
+    location ~ /\. { deny all; }
+}
+```
+
+| # | 要点 | 说明 |
+|---|---|---|
+| ① | `root` 指向 `out/` | 和 Vite 阶段指 `dist/` 同理：只发产物，不发源码 |
+| ② | `try_files` 的四个参数 | 见下方 10.5，这是本阶段最关键的一行 |
+| ③ | 资源目录从 `/assets/` 变成 `/_next/static/` | Next.js 的默认资源路径，文件名同样带 hash，缓存策略照搬 |
+| ④ | `error_page 404 /404.html` + `internal` | 返回 Next.js 渲染好的 404 页，状态码仍是 404；`internal` 防止用户直接访问 `/404.html` |
+
+缓存策略和第 9 节完全一致：**HTML `no-cache`，hash 资源 `immutable`**。仍然遵守「`expires` 与 `add_header Cache-Control` 二选一」。
+
+### 10.5 `/text-lab` 问题：三次迭代才做对
+
+需求是：`/text-lab` 直达和刷新都要 **200**，未知路径仍然 **404**。这一行 `try_files` 迭代了三次：
+
+**迭代 1：`try_files $uri $uri.html $uri/ =404;`**（`trailingSlash` 默认 false，产物是 `text-lab.html`）
+
+| 请求 | 结果 | 问题 |
+|---|---|---|
+| `/text-lab` | 200 ✅ | `$uri.html` 命中 |
+| `/text-lab/` | **403** ❌ | 目录 `text-lab/` 存在但没有 `index.html`，nginx 拒绝列目录 |
+
+**迭代 2：加 `trailingSlash: true`**，产物变成 `text-lab/index.html`。
+
+| 请求 | 结果 | 问题 |
+|---|---|---|
+| `/text-lab/` | 200 ✅ | 目录 + `index` 命中 |
+| `/text-lab` | **301** ❌ | `$uri/` 命中目录后，nginx 自动重定向到带斜杠版本 |
+
+301 并不算错（浏览器会跟上），但多一次往返，而且和「直达要 200」的预期不符。
+
+**迭代 3：`try_files $uri $uri/index.html $uri.html =404;`**（最终方案）
+
+把 `$uri/` 换成 `$uri/index.html`：直接检查目录下的 `index.html` 文件，nginx 把它当普通文件返回，**不触发目录重定向**。
+
+| 请求 | 结果 | 原因 |
+|---|---|---|
+| `/` | 200 | `$uri/` 不在列表里，但 `index` 指令处理根路径 |
+| `/text-lab` | **200** ✅ | `$uri/index.html` → `text-lab/index.html` |
+| `/text-lab/` | **200** ✅ | `$uri` 规范化后同上 |
+| `/text-lab/index.txt` | 200 | `$uri` 直接命中文件 |
+| `/no-such-route` | **404** ✅ | 四个候选都不存在 → `=404` → `error_page` → Next.js 404 页 |
+
+保留 `$uri.html` 是为了兼容 `trailingSlash: false` 的产物形态，两种构建方式这份配置都能用。
+
+**两条经验**：
+
+1. `try_files` 里 `$uri/` 的语义是「这是目录」，命中后会走 `index` 指令，而目录 URL 没有尾斜杠时 nginx 会 **301**。想避免重定向就直接写 `$uri/index.html`。
+2. 带斜杠和不带斜杠是两个不同的 URL，**测试时必须两个都测**。我在自检脚本里把 `/text-lab` 和 `/text-lab/` 列为两条独立断言。
+
+### 10.6 发布流程与自检
+
+```bash
+npm run build                  # output: "export" → out/
+sudo bash deploy/apply.sh      # 检查 out/ → 装配置 → nginx -t → reload → 自检
+```
+
+`apply.sh` 相比 Vite 阶段的变化：
+
+- 前置检查改为 `out/index.html`、`out/text-lab/index.html`、`out/text-lab/index.txt`、`out/404.html`、`out/_next/static/`。
+- 断言 `/text-lab` **和** `/text-lab/` 都是 200；`/definitely-not-a-route` 是 404，且响应体包含 Next.js 404 页面的文案。
+- 资源路径的正则从 `/assets/` 改为 `/_next/static/`，仍然从 HTML 里动态提取，不写死 hash。
+
+沙箱实测（8096 端口 + 真实 `out/`）：全部 ✅。
+
+### 10.7 备选方案：Node 生产服务 + nginx 反向代理（完整记录）
+
+当项目需要 API 路由、Server Actions、中间件、ISR 等**服务端能力**时，静态导出不可用，必须走这条路。
+
+#### 第 1 步：构建配置
+
+`next.config.mjs` **不能有** `output: "export"`（这是硬性限制，见下方踩坑）。
+
+#### 第 2 步：nginx 改成反向代理
+
+`deploy/zero-to-tech-proxy.conf`（已入库，未启用）：
+
+```nginx
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+
+    location / {
+        proxy_pass http://127.0.0.1:3001;       # 转发给 Next.js
+        proxy_http_version 1.1;
+
+        proxy_set_header Host              $host;                    # 原始域名
+        proxy_set_header X-Real-IP         $remote_addr;             # 真实客户端 IP
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;                  # http / https
+
+        proxy_set_header Connection "";     # 上游用 keepalive
+        proxy_buffering off;                # 支持 Next.js 流式响应
+        client_max_body_size 10m;
+    }
+
+    error_page 502 503 504 /50x.html;       # 后端挂了给个像样的页面
+    location = /50x.html { root /usr/share/nginx/html; internal; }
+}
+```
+
+**与静态方案的三个本质区别**：
+
+| | 静态导出 | 反向代理 |
+|---|---|---|
+| nginx 的工作 | 自己读磁盘文件返回 | 把请求原样转给后端，把响应原样转回 |
+| 有没有 `root` / `try_files` | 有，路由靠文件名 | **没有**，路由完全由 Next.js 决定 |
+| 缓存头谁设置 | nginx 的 `add_header` | **Next.js 自己设置**，nginx 不要重复加 |
+
+四个 `proxy_set_header` 的必要性：nginx 转发时，后端看到的连接来源是 `127.0.0.1`、Host 是 `127.0.0.1:3001`。如果应用要生成绝对 URL、记访问日志、判断 HTTPS，都必须靠这些头拿到真实信息。
+
+`proxy_buffering off`：Next.js 的流式渲染（Suspense）会分块发送 HTML，nginx 默认攒满缓冲再发，会让流式失效。Next.js 官方文档也建议在自托管时关闭它。
+
+#### 第 3 步：用 systemd 守护进程
+
+手动 `npm run start` 有两个问题：终端关了进程就没了；崩溃后没人拉起来。生产环境必须交给 systemd。
+
+`deploy/zero-to-tech.service`（已入库，未启用）：
+
+```ini
+[Unit]
+Description=Next.js production server for zero-to-tech
+After=network.target
+
+[Service]
+Type=simple
+User=wyx                                   # 不用 root 跑应用
+WorkingDirectory=/home/wyx/zero-to-tech
+Environment=NODE_ENV=production
+ExecStart=/path/to/node node_modules/next/dist/bin/next start -H 127.0.0.1 -p 3001
+Restart=on-failure                          # 崩溃自动拉起
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=20                           # 给在途请求 20 秒收尾
+
+[Install]
+WantedBy=multi-user.target                 # 开机自启
+```
+
+三个要点：
+
+1. **`-H 127.0.0.1`**：只监听本机回环地址，外网无法绕过 nginx 直连 3001。这是反向代理架构的安全前提。
+2. **`ExecStart` 用 node 的绝对路径**：systemd 的 `PATH` 很干净，`npm`/`node` 可能找不到。用 `command -v node` 查出路径写死。换机器要改。
+3. **`Restart=on-failure` + `TimeoutStopSec`**：前者保证崩溃后 3 秒自动恢复；后者保证 `systemctl stop` 时给 Next.js 时间处理完正在进行的请求（官方建议 10~30 秒）。
+
+#### 第 4 步：启用与验证
+
+```bash
+# 切换配置（去掉 output: "export"）并构建
+npm run build
+
+# 启动并设置开机自启
+sudo cp deploy/zero-to-tech.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now zero-to-tech
+curl -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3001/text-lab     # 直连后端：200
+
+# 切换 nginx 到代理配置
+sudo install -m 0644 deploy/zero-to-tech-proxy.conf /etc/nginx/sites-available/zero-to-tech
+sudo nginx -t && sudo systemctl reload nginx
+curl -o /dev/null -w '%{http_code}\n' http://127.0.0.1/text-lab          # 经过 nginx：200
+
+# 日常运维
+systemctl status zero-to-tech          # 状态
+journalctl -u zero-to-tech -f          # 日志
+sudo systemctl restart zero-to-tech    # 重新构建后重启（静态文件在启动时读取）
+```
+
+端到端实测（Next 服务 3002 + 沙箱 nginx 8095）：
+
+```
+/                 → 200  Cache-Control: s-maxage=31536000          ← Next.js 自己设的
+/text-lab         → 200
+/no-such-route    → 404  响应体含 "This page could not be found"     ← Next.js 的 404 页
+后端停掉后         → 502                                          ← error_page 兜底
+```
+
+### 10.8 验证过程中踩到的四个坑
+
+**坑 1：`next start` 与 `output: "export"` 互斥。**
+
+```
+Error: "next start" does not work with "output: export" configuration.
+Use "npx serve@latest out" instead.
+```
+
+我先用静态配置构建，再尝试 `next start` 验证代理方案，后端直接报错退出，nginx 返回 404。**配置和启动方式必须配套**：`output: 'export'` → nginx 读文件；无 export → `next start`。两者不能混用。
+
+**坑 2：`distDir` 不能指向项目外的绝对路径。**
+
+```
+Read more: https://nextjs.org/docs/messages/invalid-dist-dir
+```
+
+想用 `/tmp/...` 做隔离构建行不通，`distDir` 必须在项目目录内（如 `.next-node-verify`）。
+
+**坑 3：`next build` 会清空 `.next/`，正在运行的 `next dev` 随之失效。**
+
+开发和生产**共用同一个 `.next/` 目录**。我在开发服务器运行时执行了 `npm run build`，3000 端口的 `next dev` 立刻失联，需要重启。**规律：先 build 再起 dev，或者让两者用不同的 `distDir`。**
+
+**坑 4：自己清理了自己的备份。**
+
+为验证代理方案临时改了 `next.config.mjs`，用 `cp` 做了备份；验证脚本末尾的清理命令 `rm -rf` 把备份一起删了，等 `trap` 想恢复时备份已不存在。结果项目配置一度停留在临时状态。所幸内容已知，已手动还原并重新构建验证。**教训：清理步骤要明确列出要删的东西，不要顺手删备份；破坏性操作前先确认恢复路径可用。**
+
+### 10.9 怎么选：静态导出 vs Node 服务
+
+| 问题 | 静态导出 | Node 服务 |
+|---|---|---|
+| 有 API 路由 / Server Actions？ | ❌ 不支持 | ✅ |
+| 有中间件 / 请求头读取？ | ❌ | ✅ |
+| 有动态路由且参数不可枚举？ | ❌ | ✅ |
+| 纯展示页面、内容构建时确定？ | ✅ 最合适 | 可以但浪费 |
+| 服务器资源占用 | 几乎为零（只有 nginx） | 常驻一个 Node 进程 |
+| 运维复杂度 | 低：无进程、无日志、无 systemd | 高：进程守护、日志轮转、重启策略 |
+| 出故障时 | 基本不会 | 后端崩了全站 502 |
+
+**结论：能静态就静态，需要服务端能力再上 Node 服务。** 本项目当前属于前者。
+
+---
+
 ## 附录 A：仓库里的 `deploy/` 目录
 
 配置和脚本已随代码一起入库，**权威版本以文件为准**（本文档只讲解思路，避免两处内容漂移）：
 
 ```
 deploy/
-├── zero-to-tech.conf   # 站点配置模板（第 9 节那版：root 指向 dist/、关闭回退、hash 缓存）
-├── apply.sh            # 部署：检查 dist → 装配置 → 停 default → 启用 → nginx -t → reload → 断言自检
-└── rollback.sh         # 回滚：删本站软链 → 恢复 default → reload
+├── zero-to-tech.conf          # 当前生效：Next.js 静态导出（root 指向 out/，第 10.3~10.5 节）
+├── zero-to-tech-proxy.conf     # 备选未启用：Node 生产服务的 nginx 反向代理（第 10.7 节）
+├── zero-to-tech.service        # 备选未启用：systemd 单元，守护 next start（第 10.7 节）
+├── apply.sh                    # 部署：检查 out/ → 装配置 → 停 default → 启用 → nginx -t → reload → 断言自检
+└── rollback.sh                 # 回滚：删本站软链 → 恢复 default → reload
 ```
 
 ```bash
-npm run build                  # 先构建产物（dist/ 不入库）
-sudo bash deploy/apply.sh      # 部署
+npm run build                  # 先构建产物（out/、dist/ 都不入库）
+sudo bash deploy/apply.sh      # 部署（静态导出方案）
 sudo bash deploy/rollback.sh   # 回滚
 ```
 
@@ -711,4 +1024,14 @@ npm run build && sudo bash deploy/apply.sh
 curl -sS -D- -o /dev/null http://127.0.0.1/assets/index-*.js | grep -i cache-control   # 应用 immutable
 curl -sS -D- -o /dev/null http://127.0.0.1/ | grep -i cache-control                     # 应为 no-cache
 curl -o /dev/null -w '%{http_code}\n' http://127.0.0.1/text-lab                        # 404（无回退）
+
+# Next.js 静态导出（第 10 节，当前采用）
+npm run build && sudo bash deploy/apply.sh            # out/ 由 nginx 直接服务
+curl -o /dev/null -w '%{http_code}\n' http://127.0.0.1/text-lab   # 200
+curl -o /dev/null -w '%{http_code}\n' http://127.0.0.1/no-such   # 404（Next.js 404 页面）
+
+# Next.js Node 生产服务（备选，第 10.7 节）
+sudo systemctl status zero-to-tech                 # 服务状态
+journalctl -u zero-to-tech -f                     # 服务日志
+curl -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3001/text-lab   # 直连 Next 验证
 ```

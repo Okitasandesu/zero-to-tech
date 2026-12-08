@@ -1,0 +1,28 @@
+# /etc/systemd/system/zero-to-tech.service
+# 备选方案（未启用）：用 systemd 守护 Next.js 生产服务器。
+#
+#   sudo cp deploy/zero-to-tech.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now zero-to-tech
+#
+# 以普通用户 wyx 运行，只监听 127.0.0.1:3001，由 nginx 反向代理对外服务。
+# Node 路径来自 `command -v node`，换机器后需要核对。
+
+[Unit]
+Description=Next.js production server for zero-to-tech
+After=network.target
+
+[Service]
+Type=simple
+User=wyx
+WorkingDirectory=/home/wyx/zero-to-tech
+Environment=NODE_ENV=production
+ExecStart=/home/wyx/.local/share/pi-node/node-v22.23.2-linux-x64/bin/node node_modules/next/dist/bin/next start -H 127.0.0.1 -p 3001
+Restart=on-failure
+RestartSec=3
+# 停止时给 next start 时间处理完在途请求
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

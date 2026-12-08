@@ -63,3 +63,16 @@ React的基本目录结构：
 - 路由：最simple的vite项目只有一个index.html，此时若想直接通过url访问其他页面，比如 /xxx，会404，因为找不到这个文件
 - SEO：通常爬虫不执行JS，拿到的是空页面，所以需要在服务端渲染，把html返回给爬虫
 - 首屏渲染：最simple的vite项目的index.html是空的，需要继续下载里面的js然后运行才有内容，这很慢
+
+Next.js的实现方式：
+- 路由：约定目录结构，一个基本的nextjs结构如下：
+  - app：路由目录，每个子目录都是一个路由，本身是根路由，每个路由下有一个page.jsx文件，意义类似于react的App.jsx，但一般会更单纯；还有一个可选的layout.jsx文件，用于定义页面布局，根页面的layout.jsx是必须的，它的作用类似index.html + main.jsx + App.jsx
+  - components、css、data：这几个就是从原来的src里拆出来的，components的语法有些不一样
+    - components里比react多的一个重要的语句是顶层的“use client”，有这个语句的组件需要动态渲染，所以得客户端运行js代码，没有的则是静态的，可以服务端预渲染（当然，有use client的组件也有可以预渲染的部分，nextjs也会做）
+
+**使用nextjs后，原来的vite就换成next了，包括构建命令和配置文件next.config.mjs**
+
+nextjs项目的部署：
+- 基于nextjs提供的服务进程：通过这个服务进程来动态渲染，nextjs的默认配置
+- 静态编译 + 后端动态：本项目用这个，需要在next.config.mjs里配置const nextConfig = {output: "export",};
+  - 输出目录由dist变为out
